@@ -1,3 +1,5 @@
+> **BioCache fork:** [Qwen2.5-VL-7B streaming adapter](biocache_adapt/QWEN25_STREAMING.md), with CPU integration tests and memory accounting.
+
 # LiveVLM
 LiveVLM: Efficient Online Video Understanding via Streaming-Oriented KV Cache and Retrieval (DAC'26)
 

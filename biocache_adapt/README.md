@@ -1,3 +1,5 @@
+> **Qwen2.5-VL adaptation (2026-11-15):** [native streaming entry, protocol, tests and porting changes](QWEN25_STREAMING.md). Earlier adapter interfaces are documented below.
+
 # LiveVLM BioCache adapter
 
 This package adds a strict streaming evaluation surface without replacing the
