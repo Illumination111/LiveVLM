@@ -43,7 +43,7 @@ class Policy:
             op = self._operator()
             self.cache = cache_from([op.cache_compression_diversity(k, v, i,
                                      {'query_states': engine._queries[i], 'prefix_len': prefix})
-                                     for i, (k, v) in enumerate(pairs(self.cache))])
+                                     for i, (k, v) in enumerate(pairs(self.cache))], state_from=self.cache)
         engine._queries.clear()
 
     def tail_context(self, engine):
