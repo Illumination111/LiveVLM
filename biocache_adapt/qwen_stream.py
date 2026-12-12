@@ -25,6 +25,10 @@ from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
 from transformers.cache_utils import DynamicCache
 
 
+RETRIEVAL_OBSERVATION_LEN = 32
+_OPTION_LABEL = re.compile(r'^\s*(?:\([A-D]\)|\[[A-D]\]|[A-D][.):：、])\s*', re.IGNORECASE)
+
+
 @dataclass
 class StreamConfig:
     model_path: str = '/publicdata/model/Qwen2.5-VL-7B-Instruct'
@@ -47,6 +51,7 @@ class StreamConfig:
     granularity_topks: tuple = (12, 3, 1)
     scatter_ratio: float = .2
     retrieval_ratio: float = .5
+    retrieval_question_only: bool = False
 
     def __post_init__(self):
         for name in ('max_pixels', 'max_new_tokens', 'cpu_threads', 'cache_tokens',
@@ -440,23 +445,71 @@ class QwenStreamAdapter:
             self._workspace_peaks['prepared_vision_tensors'], prepared['cpu'] + prepared['cuda'])
         return features, positions, grid
 
-    def _question_prompt(self, prompt):
+    def _question_prompt_parts(self):
         prefix = '<|vision_end|>\n'
         if self.dialogue_events:
             prefix += '<|im_end|>\n' + ''.join(
                 '<|im_start|>' + event['role'] + '\n' + event['content'] + '<|im_end|>\n'
                 for event in self.dialogue_events) + '<|im_start|>user\n'
-        return prefix + prompt + '<|im_end|>\n<|im_start|>assistant\n'
+        return prefix, '<|im_end|>\n<|im_start|>assistant\n'
+
+    def _question_prompt(self, prompt):
+        prefix, suffix = self._question_prompt_parts()
+        return prefix + prompt + suffix
+
+    def _encode_question(self, prompt, question, question_span):
+        tokenizer = self.processor.tokenizer
+        if question_span is None:
+            batch = tokenizer(self._question_prompt(prompt), return_tensors='pt', add_special_tokens=False)
+            return batch['input_ids'].to(self.device), None
+        if (not isinstance(question_span, (list, tuple)) or len(question_span) != 2 or
+                any(type(index) is not int for index in question_span)):
+            raise ValueError('question_span must contain two integer character offsets')
+        start, end = question_span
+        if not (0 <= start < end <= len(prompt) and prompt[start:end] == question):
+            raise ValueError('question_span must exactly match question inside prompt')
+        # Map against the same encoding used for generation, including dialogue and
+        # chat delimiters: tokenizing the question alone can change boundary tokens.
+        prefix, suffix = self._question_prompt_parts()
+        batch = tokenizer(prefix + prompt + suffix, return_tensors='pt', add_special_tokens=False,
+                          return_offsets_mapping=True)
+        start, end = start + len(prefix), end + len(prefix)
+        indices = [i for i, (left, right) in enumerate(batch['offset_mapping'][0].tolist())
+                   if left < right and left < end and start < right][:RETRIEVAL_OBSERVATION_LEN]
+        if not indices:
+            raise ValueError('question_span does not overlap any prompt tokens')
+        return batch['input_ids'].to(self.device), indices
+
+    def _prefill_question(self, embeddings, cache, positions, indices):
+        if indices is None:
+            return self.forward(embeddings, cache, positions)
+        original_selector = cache.stream_selector
+        token_indices = torch.tensor(indices, device=embeddings.device)
+
+        def select_question(layer, query):
+            return original_selector(layer, query.index_select(2, token_indices))
+
+        # Restrict only the Q passed to history search. Native attention and
+        # all later forwards still see the complete prompt/cache as before.
+        cache.stream_selector = select_question
+        try:
+            return self.forward(embeddings, cache, positions)
+        finally:
+            cache.stream_selector = original_selector
 
     @torch.inference_mode()
     def answer(self, query, query_time=None, options=None, multiple=False):
         if self.stream_id is None:
             raise RuntimeError('open_stream first')
+        supplied_prompt = question_span = None
         if not isinstance(query, str):
             getter = query.get if isinstance(query, dict) else lambda name, default=None: getattr(query, name, default)
             query_time = getter('query_time', query_time)
             options = getter('options', options)
             multiple = getter('multiple', multiple)
+            supplied_prompt = getter('prompt')
+            if self.config.retrieval_question_only:
+                question_span = getter('question_span')
             query = getter('question')
         if query_time is None:
             query_time = self.last_timestamp if self.last_timestamp is not None else 0.
@@ -466,14 +519,39 @@ class QwenStreamAdapter:
             raise ValueError('question must be nonempty text')
         if self.dialogue_events and self.dialogue_events[-1]['timestamp'] > query_time:
             raise ValueError('dialogue contains future events')
-        prompt = query
-        if options:
-            prompt += '\n' + '\n'.join(f'{chr(65+i)}. {option}' for i, option in enumerate(options))
+        if supplied_prompt is not None and (not isinstance(supplied_prompt, str) or not supplied_prompt.strip()):
+            raise ValueError('prompt must be nonempty text')
+        if question_span is not None and supplied_prompt is None:
+            raise ValueError('question_span requires an explicit prompt')
+        prompt = query if supplied_prompt is None else supplied_prompt
+        if options and supplied_prompt is None:
+            prompt += '\n' + '\n'.join(f'{chr(65+i)}. {_OPTION_LABEL.sub("", str(option), count=1)}'
+                                      for i, option in enumerate(options))
             prompt += '\nReturn ' + ('all correct option letters, comma-separated.' if multiple else 'only the correct option letter.')
-        ids = self.processor.tokenizer(self._question_prompt(prompt),
-                                       return_tensors='pt', add_special_tokens=False)['input_ids'].to(self.device)
+        ids, indices = self._encode_question(prompt, query, question_span)
         embeddings = self.embedding(ids)
         start = time.perf_counter()
+        try:
+            generated = self._generate_answer(embeddings, indices)
+        except Exception:
+            if hasattr(self.policy, 'abort_query'):
+                self.policy.abort_query()
+            raise
+        finally:
+            self._active_query_cache = None
+            self._queries.clear()
+            if hasattr(self.policy, 'finish_query'):
+                self.policy.finish_query()
+        self.timings['query'] += time.perf_counter() - start
+        self._check_budget()
+        text = self.processor.tokenizer.decode(generated, skip_special_tokens=True)
+        self.last_answer = {'text': text, 'token_ids': generated, 'query_time': query_time,
+                            'parsed': parse_answer(text, options, multiple)}
+        if indices is not None:
+            self.last_answer['retrieval_query_token_indices'] = indices
+        return text
+
+    def _generate_answer(self, embeddings, indices):
         cache = self.policy.query_cache(self, embeddings)
         self._active_query_cache = cache
         position = self.next_position
@@ -488,10 +566,10 @@ class QwenStreamAdapter:
             else:
                 cache = self.forward(features, cache, pos).past_key_values
             position = max(position, int(pos.max()) + 1)
-        positions = torch.arange(position, position + ids.shape[-1], device=self.device).view(1, 1, -1).expand(3, 1, -1)
+        positions = torch.arange(position, position + embeddings.shape[1], device=self.device).view(1, 1, -1).expand(3, 1, -1)
         if hasattr(getattr(cache, "stream_extra_tail", None), "linear_state"):
             cache.linear_state = cache.stream_extra_tail.linear_state
-        out = self.forward(embeddings, cache, positions)
+        out = self._prefill_question(embeddings, cache, positions, indices)
         self._active_query_cache = out.past_key_values
         generated = []
         eos = self.model.generation_config.eos_token_id
@@ -508,16 +586,7 @@ class QwenStreamAdapter:
         self._active_query_cache = out.past_key_values
         query_bytes = storage_report(self._active_query_cache)
         self._workspace_peaks['query_kv'] = max(self._workspace_peaks['query_kv'], query_bytes['cpu'] + query_bytes['cuda'])
-        self._active_query_cache = None
-        self.timings['query'] += time.perf_counter() - start
-        if hasattr(self.policy, 'finish_query'):
-            self.policy.finish_query()
-        self._queries.clear()
-        self._check_budget()
-        text = self.processor.tokenizer.decode(generated, skip_special_tokens=True)
-        self.last_answer = {'text': text, 'token_ids': generated, 'query_time': query_time,
-                            'parsed': parse_answer(text, options, multiple)}
-        return text
+        return generated
 
     query = answer
 
@@ -589,7 +658,8 @@ def main():
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--config', help='JSON object overriding StreamConfig fields')
     parser.add_argument('--frames-jsonl', required=True, help='ordered JSON lines: timestamp, frame_path')
-    parser.add_argument('--queries-jsonl', required=True, help='ordered JSON lines: query_time, question, optional options/multiple')
+    parser.add_argument('--queries-jsonl', required=True,
+                        help='ordered JSON lines: query_time, question, optional options/multiple/prompt/question_span')
     parser.add_argument('--output', required=True)
     parser.add_argument('--max-new-tokens', type=int, default=256)
     parser.add_argument('--cache-tokens', type=int, default=6000)

@@ -95,19 +95,19 @@ class BackboneStream:
         self.policy.initialize(self)
         self._initialized = True
 
-    def _question_prompt(self, prompt):
+    def _question_prompt_parts(self):
         if self.kind == 'smolvlm':
             history = ''.join(f"<end_of_utterance>\n{e['role'].capitalize()}: {e['content']}"
                               for e in self.dialogue_events)
             return ('<fake_token_around_image>' + history +
-                    ('<end_of_utterance>\nUser: ' if history else ' ') + prompt + '<end_of_utterance>\nAssistant:')
-        query = super()._question_prompt(prompt)
+                    ('<end_of_utterance>\nUser: ' if history else ' '), '<end_of_utterance>\nAssistant:')
+        prefix, suffix = super()._question_prompt_parts()
         if self.kind == 'internvl_chat':
-            return query.replace('<|vision_end|>', '</img>', 1)
+            prefix = prefix.replace('<|vision_end|>', '</img>', 1)
         if self.kind == 'qwen3_5':
             # Use the checkpoint's non-thinking assistant prefix for short options.
-            return query + '<think>\n\n</think>\n\n'
-        return query
+            suffix += '<think>\n\n</think>\n\n'
+        return prefix, suffix
 
     @torch.inference_mode()
     def _prepare_pair(self, frames):

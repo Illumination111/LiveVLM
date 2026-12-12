@@ -1,7 +1,7 @@
 """LiveVLM's upstream diversity compression and per-head chunk retrieval."""
 import torch
 from modules.cache_utils import StreamCache
-from .qwen_stream import clone_cache, pairs, cache_from, retrieval_cache
+from .qwen_stream import RETRIEVAL_OBSERVATION_LEN, clone_cache, pairs, cache_from, retrieval_cache
 
 
 class Policy:
@@ -27,7 +27,7 @@ class Policy:
         operator.window_len = 32
         operator.scatter_ratio = self.config.scatter_ratio
         operator.chunk_size = 16
-        operator.observation_len = 32
+        operator.observation_len = RETRIEVAL_OBSERVATION_LEN
         operator.enable_biocache_observability = True
         operator.retrieval_trace = []
         operator.retrieval_overhead = []
@@ -64,5 +64,10 @@ class Policy:
             return k.clone(), v.clone()
         return retrieval_cache(self.cache, select)
 
+    def abort_query(self):
+        self.selection_trace = []
+
     def state(self):
-        return {'cache': self.cache, 'retrieval_trace': self.selection_trace}
+        # Latest selection is diagnostic; no query-derived state is streamed
+        # forward into the next question or counted as persistent history.
+        return {'cache': self.cache}

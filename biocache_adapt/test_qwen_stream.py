@@ -4,17 +4,33 @@ Exercises the native vision encoder and decoder, GQA/MRoPE, compression,
 retrieval/quantization, repeated query isolation, and streaming tail handling.
 No 7B weights or benchmark data are required.
 """
-import copy
 import json
+import os
 import unittest
-from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from PIL import Image
 from transformers import AutoProcessor, Qwen2_5_VLConfig, Qwen2_5_VLForConditionalGeneration
+from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import apply_multimodal_rotary_pos_emb
+from modules.cache_utils import StreamCache
 from .qwen_stream import QwenStreamAdapter, StreamConfig, limit_cpu, pairs, parse_answer, storage_report, retrieval_cache
 
-MODEL = '/publicdata/model/Qwen2.5-VL-7B-Instruct'
+MODEL = os.environ.get('LIVELVM_TEST_MODEL', '/publicdata/model/Qwen2.5-VL-7B-Instruct')
+BENCH_INSTRUCTIONS = (
+    'You are an advanced video question-answering AI assistant. You have been provided with some frames from '
+    'the video and a multiple-choice question related to the video. Your task is to carefully analyze the video '
+    'and provide the best answer to question, choosing from the four options provided. Respond with only the '
+    'letter (A, B, C, or D) of the correct option.\n\nQuestion: '
+)
+BENCH_OPTIONS = ['A. A compass.', 'B. A painting.', 'C. An hourglass.', 'D. A clock.']
+
+
+def bench_query(question):
+    return {'question': question, 'prompt': BENCH_INSTRUCTIONS + question + '\n\nOptions:\n' + '\n'.join(BENCH_OPTIONS),
+            'question_span': [len(BENCH_INSTRUCTIONS), len(BENCH_INSTRUCTIONS) + len(question)],
+            'query_time': 0., 'options': BENCH_OPTIONS}
 
 
 def tensors(value):
@@ -136,6 +152,140 @@ class NativeQwenTests(unittest.TestCase):
         self.assertLess(float(masks[0][0, 0, 0, 3]), -1e10)
         self.assertLess(float(masks[0][0, 0, 1, 4]), -1e10)
         self.assertTrue(torch.isfinite(output.last_hidden_state).all())
+
+    def test_explicit_prompt_and_generic_fallbacks(self):
+        a = self.adapter
+        query = bench_query('What appears in the video?')
+        # Default mode ignores even a malformed span, but honors the exact prompt.
+        query['question_span'] = [0, 1]
+        a.inject_dialogue(0., 'user', 'Look at the objects.')
+        with patch.object(a, '_encode_question', wraps=a._encode_question) as encode:
+            a.answer(query)
+            encode.assert_called_once_with(query['prompt'], query['question'], None)
+            self.assertNotIn('retrieval_query_token_indices', a.last_answer)
+            encode.reset_mock()
+            a.answer('Open question?')
+            encode.assert_called_once_with('Open question?', 'Open question?', None)
+            encode.reset_mock()
+            a.answer('Pick one?', options=['A. A compass.', 'painting'])
+            encode.assert_called_once_with(
+                'Pick one?\nA. A compass.\nB. painting\nReturn only the correct option letter.', 'Pick one?', None)
+            encode.reset_mock()
+            a.answer(SimpleNamespace(
+                question='Pick several?', options=['A. A compass.', '(b) A painting.', 'C: An hourglass.', 'D、A clock.'],
+                multiple=True))
+            encode.assert_called_once_with(
+                'Pick several?\n' + '\n'.join(BENCH_OPTIONS) + '\nReturn all correct option letters, comma-separated.',
+                'Pick several?', None)
+
+    def test_benchmark_question_slice_reaches_each_livevlm_search(self):
+        a = self.adapter
+        a.config.retrieval_question_only = True
+        self.assertEqual(a.config.device, 'cpu')
+        query = bench_query('What appears in the video? ' * 10 + '识别物体。')
+        tokenizer = a.processor.tokenizer
+        ids = tokenizer(a._question_prompt(query['prompt']), return_tensors='pt', add_special_tokens=False)['input_ids']
+        expected = list(range(80, 112))
+        question_ids, indices = a._encode_question(query['prompt'], query['question'], query['question_span'])
+        self.assertEqual(indices, expected)
+        self.assertTrue(torch.equal(question_ids, ids))
+
+        # Full Q is rotated from the actual per-layer hidden states. Intercept
+        # the upstream operator to confirm it receives precisely the slice.
+        full_queries, search_queries = {}, {}
+        def capture_full(module, args, kwargs):
+            hidden = kwargs['hidden_states']
+            q = module.q_proj(hidden).view(1, hidden.shape[1], -1, module.head_dim).transpose(1, 2)
+            k = q.new_zeros(1, module.config.num_key_value_heads, q.shape[2], q.shape[3])
+            cos, sin = kwargs['position_embeddings']
+            q, _ = apply_multimodal_rotary_pos_emb(q, k, cos, sin, module.rope_scaling['mrope_section'])
+            if hidden.shape[1] == ids.shape[-1]:
+                full_queries[module.layer_idx] = q
+        retrieval = StreamCache.query_retrieval
+        def observe_search(operator, k, v, layer, kwargs):
+            self.assertEqual(operator.observation_len, 32)
+            search_queries[layer] = kwargs['query_states'].clone()
+            return retrieval(operator, k, v, layer, kwargs)
+
+        # Compress and leave an odd tail; it must not trigger prompt slicing.
+        a.config.cache_tokens = a.system_cache.get_seq_length() + 64
+        a.config.retrieval_ratio = .4
+        for i in range(11):
+            a.push_frames([(float(i), Image.new('RGB', (112, 112), (i, 40, 190)))])
+        query['query_time'] = 10.
+        a.model.generation_config.eos_token_id = []
+        before = [t.clone() for t in tensors(a.persistent_state())]
+        handles = [layer.self_attn.register_forward_pre_hook(capture_full, with_kwargs=True, prepend=True)
+                   for layer in a.text_model.layers]
+        try:
+            with patch.object(StreamCache, 'query_retrieval', new=observe_search):
+                a.answer(query)
+        finally:
+            for handle in handles:
+                handle.remove()
+        self.assertEqual(a.last_answer['retrieval_query_token_indices'], expected)
+        self.assertEqual(len(a.last_answer['token_ids']), 3)
+        self.assertEqual(sorted(search_queries), [0, 1])
+        for layer, actual in search_queries.items():
+            self.assertTrue(torch.equal(actual, full_queries[layer][:, :, expected]))
+            self.assertFalse(torch.equal(actual, full_queries[layer][:, :, :32]))
+        self.assertTrue(any(t['selected_chunks'] > 0 for t in a.policy.selection_trace))
+        self.assertIsNone(a.temporary_state()['active_query_kv'])
+        self.assertFalse(a.temporary_state()['current_layer_query_observations'])
+        after = list(tensors(a.persistent_state()))
+        self.assertEqual(len(before), len(after))
+        for old, new in zip(before, after):
+            self.assertTrue(torch.equal(old, new))
+        self.assertEqual(len(a.pending), 1)
+
+    def test_anchored_unicode_span_and_cleanup_on_failed_search(self):
+        a = self.adapter
+        a.config.retrieval_question_only = True
+        question = '猫🐱?'
+        a.inject_dialogue(0., 'user', question)
+        query = bench_query(question)
+        # Also mention the question in the instructions; the supplied span
+        # disambiguates it from both this duplicate and the dialogue.
+        query['prompt'] = question + query['prompt']
+        query['question_span'] = [i + len(question) for i in query['question_span']]
+        batch = a.processor.tokenizer(a._question_prompt(query['prompt']), add_special_tokens=False,
+                                      return_offsets_mapping=True)
+        start = a._question_prompt(query['prompt']).rindex(question)
+        end = start + len(question)
+        expected = [i for i, (left, right) in enumerate(batch['offset_mapping'])
+                    if left < right and left < end and start < right]
+        self.assertGreater(len(expected), 0)
+        self.assertLess(len(expected), 32)
+        invalid = dict(query, question_span=[0, 1])
+        with self.assertRaisesRegex(ValueError, 'exactly match'):
+            a.answer(invalid)
+        original_retrieval = StreamCache.query_retrieval
+        observed_lengths = []
+        def fail_second_layer(operator, k, v, layer, kwargs):
+            observed_lengths.append(kwargs['query_states'].shape[2])
+            if layer == 1:
+                raise RuntimeError('failed during search')
+            return original_retrieval(operator, k, v, layer, kwargs)
+
+        query_cache = a.policy.query_cache
+        caches = []
+        def save_cache(*args):
+            cache = query_cache(*args)
+            caches.append((cache, cache.stream_selector))
+            return cache
+        with (patch.object(a.policy, 'query_cache', side_effect=save_cache),
+              patch.object(StreamCache, 'query_retrieval', new=fail_second_layer)):
+            with self.assertRaisesRegex(RuntimeError, 'failed during search'):
+                a.answer(query)
+        self.assertEqual(observed_lengths, [len(expected)] * 2)
+        self.assertIs(caches[0][0].stream_selector, caches[0][1])
+        self.assertIsNone(a.temporary_state()['active_query_kv'])
+        self.assertFalse(a.temporary_state()['current_layer_query_observations'])
+        self.assertFalse(a.policy.selection_trace)
+        a.answer(query)
+        self.assertEqual(a.last_answer['retrieval_query_token_indices'], expected)
+        a.answer(dict(query, question_span=None))
+        self.assertNotIn('retrieval_query_token_indices', a.last_answer)
 
     def test_dialogue_future_guard_and_total_budget(self):
         a = self.adapter

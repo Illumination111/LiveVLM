@@ -16,7 +16,7 @@ pip install -r biocache_adapt/requirements-qwen.txt
 python -m biocache_adapt.test_qwen_stream
 ```
 
-Tests run a randomly initialized tiny **real Qwen2.5-VL** on CPU. They exercise the native video encoder and decoder, method-specific compression/retrieval, query rollback, causal masks after retrieval, real PTS, odd tails, stream reset, option parsing, dialogue chronology, and storage-budget failures. CPU affinity and frozen weights are checked. Real 7B GPU execution and benchmark quality/latency validation remain pending; these tests establish execution and invariants.
+Tests run a randomly initialized tiny **real Qwen2.5-VL** on CPU. Set `LIVELVM_TEST_MODEL` to a local Qwen2.5-VL-3B-Instruct directory to use its actual tokenizer and processor without loading the checkpoint weights. The tests exercise native video encoding and decoding, compression and per-layer retrieval, query rollback, causal masks, real PTS, odd tails, stream reset, option parsing, dialogue chronology, and storage-budget failures.
 
 ## Usage
 
@@ -33,7 +33,7 @@ report = adapter.close_stream()
 adapter.dispose()
 ```
 
-Prepare ordered `frames.jsonl` (`timestamp`, `frame_path`) and `queries.jsonl` (`query_time`, `question`; optional `query_id`, `options`, `multiple`). Frame paths are relative to the manifest. Timestamps are actual video PTS in seconds; the benchmark driver performs common 1-fps sampling. Adapters consume external frames and never seek source videos.
+Prepare ordered `frames.jsonl` (`timestamp`, `frame_path`) and `queries.jsonl` (`query_time`, `question`; optional `query_id`, `options`, `multiple`, `prompt`, `question_span`). Frame paths are relative to the manifest. Timestamps are actual video PTS in seconds; the benchmark driver performs common 1-fps sampling. Adapters consume external frames and never seek source videos.
 
 ```bash
 python -m biocache_adapt.qwen_stream \
@@ -66,6 +66,8 @@ Defaults track native growth; they are **not equal-total-byte budgets**. Retriev
 ## Method integration
 
 Calls upstream diversity compression and per-head chunk retrieval. Defaults: 6,000 persistent KV tokens including prefix, 392 recent exact tokens, scatter ratio 0.2, 16-token retrieval chunks, retrieval ratio 0.5. Actual per-layer current Q drives retrieval. Source-position Qwen MRoPE replaces the original position-agnostic scalar-RoPE path; this positional adaptation requires quality evaluation.
+
+An explicit `prompt` takes precedence over constructing one from `question` and `options`. To keep the StreamingBench template for generation while removing it from the search query, set `retrieval_question_only: true` and supply `question_span: [start, end]` as half-open Python character offsets in that explicit `prompt`. `prompt[start:end]` must exactly equal `question`. Each layer's search receives at most the first 32 tokens that overlap the span in the full wrapped prompt encoding. `last_answer["retrieval_query_token_indices"]` records their indices in that encoding. With the switch off (default) or no span supplied, search uses the legacy first 32 prompt positions. The rerun settings can be supplied independently as `cache_tokens: 12000`, `recent_tokens: 360`, `retrieval_ratio: 0.4`, and `scatter_ratio: 0.2`.
 
 ## Validation limits
 
